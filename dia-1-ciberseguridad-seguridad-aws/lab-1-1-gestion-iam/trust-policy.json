@@ -1,0 +1,13 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AllowAssumeRole",
+            "Effect": "Allow",
+            "Principal": {
+                "AWS": "arn:aws:iam::ACCOUNT_ID:user/iam-junior-auditor-{nombre-participante}"
+            },
+            "Action": "sts:AssumeRole"
+        }
+    ]
+}
