@@ -1,0 +1,407 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Lab 1.2 - Proteccion de Infraestructura con AWS WAF y AWS Network Firewall'
+
+Parameters:
+  NombreParticipante:
+    Type: String
+    Description: 'Identificador del participante (usado como sufijo en todos los recursos)'
+    AllowedPattern: '^[a-z0-9-]+'
+    ConstraintDescription: 'Solo letras minusculas, numeros y guiones'
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: 'ID de la VPC preexistente (proporcionado por el instructor)'
+
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: 'IDs de las subredes publicas preexistentes (minimo 2 para ALB)'
+
+  PrivateSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: 'ID de la subred privada preexistente para EC2 y RDS'
+
+  FirewallSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: 'ID de la subred de firewall preexistente para Network Firewall'
+
+  InternetGatewayId:
+    Type: String
+    Description: 'ID del Internet Gateway preexistente para Ingress Routing'
+
+Resources:
+  # ============================================================
+  # Security Groups (dentro de VPC preexistente)
+  # ============================================================
+
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Security Group para ALB - ${NombreParticipante}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub 'sg-alb-${NombreParticipante}'
+
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Security Group para EC2 - ${NombreParticipante}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub 'sg-ec2-${NombreParticipante}'
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Security Group para RDS - ${NombreParticipante}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref EC2SecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub 'sg-rds-${NombreParticipante}'
+
+  # ============================================================
+  # IAM Role y Instance Profile para SSM Session Manager
+  # ============================================================
+
+  EC2SSMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'role-ec2-ssm-${NombreParticipante}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Name
+          Value: !Sub 'role-ec2-ssm-${NombreParticipante}'
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub 'profile-ec2-ssm-${NombreParticipante}'
+      Roles:
+        - !Ref EC2SSMRole
+
+  # ============================================================
+  # Application Load Balancer, Target Group y Listener
+  # ============================================================
+
+  AppLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub 'alb-lab12-${NombreParticipante}'
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Ref PublicSubnetIds
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub 'alb-lab12-${NombreParticipante}'
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'tg-lab12-${NombreParticipante}'
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VpcId
+      TargetType: instance
+      Targets:
+        - Id: !Ref WebInstance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      Tags:
+        - Key: Name
+          Value: !Sub 'tg-lab12-${NombreParticipante}'
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref AppLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  # ============================================================
+  # EC2 Instance (en subred privada preexistente)
+  # ============================================================
+
+  WebInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: LabDatabase
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      SubnetId: !Ref PrivateSubnetId
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      UserData:
+        Fn::Base64:
+          Fn::Sub:
+            - |
+              #!/bin/bash
+              export DB_HOST='${DBHost}'
+              export DB_USER='admin'
+              export DB_PASS='Lab12Password!'
+              export DB_NAME='lab12db'
+
+              # Ejecutar script de configuracion
+              yum update -y
+              yum install -y httpd php php-mysqli
+
+              cat > /var/www/html/index.php << 'PHPEOF'
+              <?php
+              $host = getenv('DB_HOST');
+              $user = getenv('DB_USER');
+              $pass = getenv('DB_PASS');
+              $db   = getenv('DB_NAME');
+
+              $conn = new mysqli($host, $user, $pass, $db);
+
+              if ($conn->connect_error) {
+                  die("Error de conexion: " . $conn->connect_error);
+              }
+
+              // Crear tabla si no existe
+              $conn->query("CREATE TABLE IF NOT EXISTS employees (
+                  id INT AUTO_INCREMENT PRIMARY KEY,
+                  name VARCHAR(100),
+                  department VARCHAR(100),
+                  email VARCHAR(100)
+              )");
+
+              // Insertar datos de ejemplo si la tabla esta vacia
+              $result = $conn->query("SELECT COUNT(*) as count FROM employees");
+              $row = $result->fetch_assoc();
+              if ($row['count'] == 0) {
+                  $conn->query("INSERT INTO employees (name, department, email) VALUES
+                      ('Ana Garcia', 'Ingenieria', 'ana@example.com'),
+                      ('Carlos Lopez', 'Ventas', 'carlos@example.com'),
+                      ('Maria Rodriguez', 'Recursos Humanos', 'maria@example.com')");
+              }
+
+              $searchResult = '';
+              if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+                  $search = $_POST['search'];
+                  // VULNERABILIDAD INTENCIONAL: Sin sanitizacion (SQLi)
+                  $sql = "SELECT * FROM employees WHERE name LIKE '%$search%'";
+                  $res = $conn->query($sql);
+                  if ($res && $res->num_rows > 0) {
+                      $searchResult .= '<table border="1"><tr><th>ID</th><th>Nombre</th><th>Departamento</th><th>Email</th></tr>';
+                      while ($row = $res->fetch_assoc()) {
+                          // VULNERABILIDAD INTENCIONAL: Sin htmlspecialchars (XSS)
+                          $searchResult .= "<tr><td>{$row['id']}</td><td>{$row['name']}</td><td>{$row['department']}</td><td>{$row['email']}</td></tr>";
+                      }
+                      $searchResult .= '</table>';
+                  } else {
+                      // VULNERABILIDAD INTENCIONAL: Refleja entrada sin escape (XSS)
+                      $searchResult = "<p>No se encontraron resultados para: $search</p>";
+                  }
+              }
+              ?>
+              <html>
+              <head><title>Busqueda de Empleados</title></head>
+              <body>
+              <h1>Busqueda de Empleados</h1>
+              <form method="POST">
+                  <input type="text" name="search" placeholder="Buscar empleado...">
+                  <button type="submit">Buscar</button>
+              </form>
+              <?php echo $searchResult; ?>
+              </body>
+              </html>
+              PHPEOF
+
+              systemctl start httpd
+              systemctl enable httpd
+            - DBHost: !GetAtt LabDatabase.Endpoint.Address
+      Tags:
+        - Key: Name
+          Value: !Sub 'ec2-webinstance-${NombreParticipante}'
+
+  # ============================================================
+  # AWS Network Firewall (en subred de firewall preexistente)
+  # ============================================================
+
+  NetworkFirewall:
+    Type: AWS::NetworkFirewall::Firewall
+    Properties:
+      FirewallName: !Sub 'anfw-lab12-${NombreParticipante}'
+      FirewallPolicyArn: !Ref FirewallPolicy
+      VpcId: !Ref VpcId
+      SubnetMappings:
+        - SubnetId: !Ref FirewallSubnetId
+      Tags:
+        - Key: Name
+          Value: !Sub 'anfw-lab12-${NombreParticipante}'
+
+  # ============================================================
+  # Firewall Policy y Stateful Rule Group (vacios para config manual)
+  # ============================================================
+
+  StatefulRuleGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Properties:
+      RuleGroupName: !Sub 'anfw-rules-${NombreParticipante}'
+      Type: STATEFUL
+      Capacity: 100
+      RuleGroup:
+        RulesSource:
+          RulesString: ''
+      Tags:
+        - Key: Name
+          Value: !Sub 'anfw-rules-${NombreParticipante}'
+
+  FirewallPolicy:
+    Type: AWS::NetworkFirewall::FirewallPolicy
+    Properties:
+      FirewallPolicyName: !Sub 'anfw-policy-${NombreParticipante}'
+      FirewallPolicy:
+        StatelessDefaultActions:
+          - 'aws:forward_to_sfe'
+        StatelessFragmentDefaultActions:
+          - 'aws:forward_to_sfe'
+        StatefulRuleGroupReferences:
+          - ResourceArn: !Ref StatefulRuleGroup
+      Tags:
+        - Key: Name
+          Value: !Sub 'anfw-policy-${NombreParticipante}'
+
+  # ============================================================
+  # Ingress Routing (tabla de rutas asociada al IGW preexistente)
+  # ============================================================
+
+  IGWRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub 'rt-igw-ingress-${NombreParticipante}'
+
+  IGWRouteTableAssociation:
+    Type: AWS::EC2::GatewayRouteTableAssociation
+    Properties:
+      GatewayId: !Ref InternetGatewayId
+      RouteTableId: !Ref IGWRouteTable
+
+  IngressRoute:
+    Type: AWS::EC2::Route
+    DependsOn: NetworkFirewall
+    Properties:
+      RouteTableId: !Ref IGWRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !Select
+        - 0
+        - !Split
+          - ':'
+          - !Select
+            - 0
+            - !GetAtt NetworkFirewall.EndpointIds
+
+  # ============================================================
+  # Database (RDS en subred privada preexistente)
+  # ============================================================
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub 'Subnet Group para RDS - ${NombreParticipante}'
+      SubnetIds:
+        - !Ref PrivateSubnetId
+        - !Select
+          - 0
+          - !Ref PublicSubnetIds
+      Tags:
+        - Key: Name
+          Value: !Sub 'dbsubnet-lab12-${NombreParticipante}'
+
+  LabDatabase:
+    Type: AWS::RDS::DBInstance
+    DependsOn: DBSubnetGroup
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub 'rds-lab12-${NombreParticipante}'
+      DBInstanceClass: db.t3.micro
+      Engine: mysql
+      DBName: lab12db
+      MasterUsername: admin
+      MasterUserPassword: 'Lab12Password!'
+      AllocatedStorage: '20'
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      PubliclyAccessible: false
+      Tags:
+        - Key: Name
+          Value: !Sub 'rds-lab12-${NombreParticipante}'
+
+  # ============================================================
+  # AWS WAF (WebACL vacio y asociacion al ALB)
+  # ============================================================
+
+  LabWebACL:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub 'waf-webacl-${NombreParticipante}'
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub 'waf-webacl-${NombreParticipante}'
+      Rules: []
+      Tags:
+        - Key: Name
+          Value: !Sub 'waf-webacl-${NombreParticipante}'
+
+  WebACLAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref AppLoadBalancer
+      WebACLArn: !GetAtt LabWebACL.Arn
+
+  # ============================================================
+  # Outputs
+  # ============================================================
+
+Outputs:
+  ALBDNSName:
+    Description: 'URL del Application Load Balancer'
+    Value: !GetAtt AppLoadBalancer.DNSName
+
+  WebInstanceId:
+    Description: 'ID de la instancia EC2 para SSM Session Manager'
+    Value: !Ref WebInstance
+
+  StackName:
+    Description: 'Nombre de la pila de CloudFormation'
+    Value: !Ref AWS::StackName

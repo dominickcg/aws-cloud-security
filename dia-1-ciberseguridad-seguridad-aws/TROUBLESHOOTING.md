@@ -130,6 +130,150 @@ Esta guía contiene soluciones a errores comunes que pueden surgir durante los l
 
 ---
 
+## Lab 1.2: Protección de Infraestructura con AWS WAF y AWS Network Firewall
+
+### Error: Fallo en creación de pila CloudFormation (estado `ROLLBACK_COMPLETE` o `CREATE_FAILED`)
+
+**Síntoma**: Al crear la pila `cfn-infra-segura-{nombre-participante}` en CloudFormation, el estado cambia a `ROLLBACK_COMPLETE` o `CREATE_FAILED` en lugar de `CREATE_COMPLETE`.
+
+**Causas posibles**:
+1. Ya existe una pila con el mismo nombre `cfn-infra-segura-{nombre-participante}` en la cuenta
+2. Su usuario no tiene permisos suficientes para crear uno o más de los recursos definidos en la plantilla (EC2, RDS, WAF, Network Firewall, IAM)
+3. Se ha excedido la cuota de algún recurso en la cuenta compartida (instancias EC2, bases de datos RDS, WebACLs de WAF)
+4. Los parámetros de red ingresados (VPC ID, Subnet IDs, IGW ID) son incorrectos o no existen en la región seleccionada
+
+**Solución**:
+1. Navegue a **CloudFormation** > **Pilas** y seleccione la pila fallida
+2. Haga clic en la pestaña **Eventos** para identificar el recurso y el error específico que causó el fallo
+3. Verifique que el nombre de la pila incluye su sufijo `{nombre-participante}` y que no existe otra pila con el mismo nombre
+4. Verifique que los valores de los parámetros de red coinciden con los proporcionados por el instructor
+5. Si la pila quedó en estado `ROLLBACK_COMPLETE`, elimínela antes de intentar crearla nuevamente
+6. Si el error persiste, notifique al instructor proporcionando el mensaje de error exacto de la pestaña **Eventos**
+
+⚠️ **Importante**: No intente modificar los parámetros de red ni crear recursos de red manualmente. Los valores correctos serán proporcionados por el instructor.
+
+---
+
+### Error: Parámetros de red incorrectos (IDs de VPC, subredes o IGW no válidos)
+
+**Síntoma**: La pila de CloudFormation falla al crear recursos que dependen de la VPC o las subredes, mostrando errores como "The subnet ID does not exist", "The vpc ID does not exist" o "Value for parameter groupId is invalid".
+
+**Causas posibles**:
+1. Se ingresó un ID de VPC, subred o Internet Gateway que no existe en la región actual
+2. Las subredes seleccionadas no pertenecen a la VPC indicada por el instructor
+3. Se confundieron los IDs de las subredes públicas, privada y de firewall al ingresarlos en los parámetros
+
+**Solución**:
+1. Confirme con el instructor los valores exactos de los parámetros de red: VPC ID, IDs de subredes públicas, ID de subred privada, ID de subred de firewall e ID del Internet Gateway
+2. Verifique que está trabajando en la región correcta (esquina superior derecha de la consola)
+3. Elimine la pila fallida navegando a **CloudFormation** > **Pilas**, seleccionando la pila y haciendo clic en **Eliminar**
+4. Vuelva a crear la pila con los valores correctos proporcionados por el instructor
+
+⚠️ **Importante**: Los IDs de la infraestructura de red son recursos compartidos proporcionados por el instructor. No intente crear su propia VPC, subredes ni Internet Gateway.
+
+---
+
+### Error: Aplicación no accesible vía ALB (timeout o error de conexión)
+
+**Síntoma**: Al acceder a la URL del ALB obtenida desde los Outputs de la pila de CloudFormation, el navegador muestra un error de timeout, "Este sitio no se puede alcanzar" o "Connection refused".
+
+**Causas posibles**:
+1. La pila de CloudFormation aún está en proceso de creación y los recursos no están completamente disponibles
+2. El Security Group del ALB no permite tráfico entrante en el puerto 80
+3. La instancia EC2 no pasó las comprobaciones de estado y aparece como no saludable en el Target Group
+4. El script de UserData no se ejecutó correctamente y Apache no está en ejecución
+
+**Solución**:
+1. Verifique que la pila de CloudFormation está en estado `CREATE_COMPLETE` en la consola de **CloudFormation**
+2. Navegue a **EC2** > **Grupos de destino** (Target Groups), seleccione el grupo de destino de su pila y verifique que la instancia aparece como **healthy**
+3. Si la instancia aparece como **unhealthy**, espere unos minutos adicionales para que las comprobaciones de estado se completen
+
+⏱️ **Nota**: La pila puede tardar entre 15 y 20 minutos en completarse. La instancia EC2 necesita tiempo adicional para ejecutar el script de UserData e iniciar Apache. Si después de 25 minutos la aplicación sigue sin responder, notifique al instructor.
+
+---
+
+### Error: Ataques SQLi/XSS no funcionan (la aplicación no muestra resultados alterados)
+
+**Síntoma**: Al ingresar los payloads de ataque (`admin' OR '1'='1` para SQLi o `<script>alert('Tu sesión ha sido secuestrada')</script>` para XSS) en el formulario de búsqueda, la aplicación no muestra resultados alterados ni ejecuta el script en el navegador.
+
+**Causas posibles**:
+1. El script de UserData no se ejecutó correctamente durante el arranque de la instancia EC2
+2. La base de datos RDS aún no está disponible y la aplicación no puede conectarse a ella
+3. La tabla `employees` no fue creada durante la inicialización de la aplicación
+
+**Solución**:
+1. Verifique que la base de datos RDS está en estado **Disponible** navegando a **RDS** > **Bases de datos**
+2. Si la base de datos aún está en estado **Creando**, espere a que finalice antes de reintentar los ataques
+3. Si la base de datos está disponible pero los ataques no funcionan, verifique los logs de UserData conectándose a la instancia vía SSM Session Manager y revisando el archivo `/var/log/cloud-init-output.log`
+4. Si el problema persiste, notifique al instructor
+
+⏱️ **Nota**: La base de datos RDS puede tardar entre 10 y 15 minutos en estar completamente disponible después de que la pila alcance el estado `CREATE_COMPLETE`.
+
+---
+
+### Error: Error al configurar reglas WAF (WebACL no encontrado o permisos insuficientes)
+
+**Síntoma**: Al navegar a la consola de AWS WAF para agregar las reglas administradas, no se encuentra el WebACL `waf-webacl-{nombre-participante}` o aparece un error de permisos al intentar modificarlo.
+
+**Causas posibles**:
+1. El WebACL no fue creado porque la pila de CloudFormation no completó exitosamente
+2. Está buscando el WebACL en la región incorrecta
+3. No está utilizando el nombre correcto del WebACL (debe incluir su sufijo `{nombre-participante}`)
+4. Su usuario no tiene permisos suficientes para modificar recursos de AWS WAF
+
+**Solución**:
+1. Verifique que la pila de CloudFormation está en estado `CREATE_COMPLETE`
+2. Confirme que está en la región correcta (esquina superior derecha de la consola)
+3. Navegue a **AWS WAF** > **Web ACLs** y busque el WebACL que contenga su sufijo `{nombre-participante}`
+4. Asegúrese de seleccionar la pestaña **Regional** (no CloudFront) al buscar el WebACL
+5. Si recibe un error de permisos, notifique al instructor de inmediato
+
+⚠️ **Importante**: No modifique WebACLs que no contengan su sufijo `{nombre-participante}`. Estos pueden pertenecer a otros participantes.
+
+---
+
+### Error: SSM Session Manager no conecta (error al iniciar sesión o timeout)
+
+**Síntoma**: Al intentar conectarse a la instancia EC2 `ec2-webinstance-{nombre-participante}` mediante SSM Session Manager, aparece un error "Unable to start session", "TargetNotConnected" o la conexión no se establece después de varios segundos.
+
+**Causas posibles**:
+1. El rol IAM con permisos de SSM Session Manager no está correctamente adjunto a la instancia EC2
+2. La instancia EC2 se encuentra en una subred sin conectividad a Internet (necesaria para comunicarse con el servicio de SSM)
+3. El agente de SSM no se instaló o no se inició correctamente en la instancia
+4. La instancia EC2 no está en estado **En ejecución**
+
+**Solución**:
+1. Verifique que la instancia EC2 está en estado **En ejecución** navegando a **EC2** > **Instancias**
+2. Navegue a **Systems Manager** > **Session Manager** y haga clic en **Iniciar sesión**
+3. Busque la instancia `ec2-webinstance-{nombre-participante}` en la lista de instancias disponibles
+4. Si la instancia no aparece en la lista, espere unos minutos para que el agente de SSM se registre
+5. Si después de 5 minutos la instancia sigue sin aparecer, notifique al instructor
+
+⏱️ **Nota**: El agente de SSM puede tardar entre 2 y 5 minutos en registrarse después de que la instancia EC2 esté en ejecución. Sea paciente antes de reportar un problema.
+
+---
+
+### Error: Fallo en eliminación de pila (estado `DELETE_FAILED`)
+
+**Síntoma**: Al intentar eliminar la pila `cfn-infra-segura-{nombre-participante}`, el estado cambia a `DELETE_FAILED` en lugar de `DELETE_COMPLETE`.
+
+**Causas posibles**:
+1. No se revirtieron los cambios manuales realizados durante el laboratorio (reglas agregadas al WebACL de WAF o al grupo de reglas stateful del Network Firewall)
+2. Existen dependencias externas que impiden la eliminación de algún recurso de la pila
+3. Un recurso fue modificado manualmente fuera de CloudFormation y no puede ser eliminado automáticamente
+
+**Solución**:
+1. Verifique que revirtió todos los cambios manuales antes de eliminar la pila:
+   - Navegue a **AWS WAF** > **Web ACLs**, seleccione su WebACL y elimine las reglas administradas que agregó
+   - Navegue a **VPC** > **Network Firewall** > **Grupos de reglas**, seleccione su grupo de reglas stateful y elimine las reglas que agregó
+2. Navegue a **CloudFormation** > **Pilas**, seleccione la pila fallida y revise la pestaña **Eventos** para identificar el recurso que causó el fallo
+3. Reintente la eliminación haciendo clic en **Eliminar** nuevamente
+4. Si la eliminación sigue fallando, notifique al instructor proporcionando el mensaje de error exacto
+
+⚠️ **Importante**: Es fundamental revertir los cambios manuales (reglas de WAF y Network Firewall) antes de eliminar la pila. De lo contrario, CloudFormation no podrá eliminar los recursos correctamente.
+
+---
+
 ## Errores Generales
 
 ### Error: Errores de permisos
