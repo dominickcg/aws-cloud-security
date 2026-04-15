@@ -20,6 +20,10 @@ Parameters:
     Type: AWS::EC2::Subnet::Id
     Description: 'ID de la subred privada preexistente para EC2 y RDS'
 
+  PrivateSubnetId2:
+    Type: AWS::EC2::Subnet::Id
+    Description: 'ID de la segunda subred privada preexistente en una AZ diferente (requerido por RDS)'
+
   FirewallSubnetId:
     Type: AWS::EC2::Subnet::Id
     Description: 'ID de la subred de firewall preexistente para Network Firewall'
@@ -167,21 +171,24 @@ Resources:
           Fn::Sub:
             - |
               #!/bin/bash
-              export DB_HOST='${DBHost}'
-              export DB_USER='admin'
-              export DB_PASS='Lab12Password!'
-              export DB_NAME='lab12db'
 
-              # Ejecutar script de configuracion
+              # Instalar dependencias
               yum update -y
               yum install -y httpd php php-mysqli
 
+              # Crear aplicacion vulnerable con credenciales inyectadas
+              cat > /var/www/html/db-config.php << DBEOF
+              <?php
+              \$host = '${DBHost}';
+              \$user = 'admin';
+              \$pass = 'Lab12Password!';
+              \$db   = 'lab12db';
+              ?>
+              DBEOF
+
               cat > /var/www/html/index.php << 'PHPEOF'
               <?php
-              $host = getenv('DB_HOST');
-              $user = getenv('DB_USER');
-              $pass = getenv('DB_PASS');
-              $db   = getenv('DB_NAME');
+              require_once('db-config.php');
 
               $conn = new mysqli($host, $user, $pass, $db);
 
@@ -274,7 +281,7 @@ Resources:
       Capacity: 100
       RuleGroup:
         RulesSource:
-          RulesString: ''
+          RulesString: 'pass tcp any any -> any any (msg:"Placeholder rule - no action"; sid:1000001; rev:1;)'
       Tags:
         - Key: Name
           Value: !Sub 'anfw-rules-${NombreParticipante}'
@@ -319,7 +326,7 @@ Resources:
       RouteTableId: !Ref IGWRouteTable
       DestinationCidrBlock: 0.0.0.0/0
       VpcEndpointId: !Select
-        - 0
+        - 1
         - !Split
           - ':'
           - !Select
@@ -336,9 +343,7 @@ Resources:
       DBSubnetGroupDescription: !Sub 'Subnet Group para RDS - ${NombreParticipante}'
       SubnetIds:
         - !Ref PrivateSubnetId
-        - !Select
-          - 0
-          - !Ref PublicSubnetIds
+        - !Ref PrivateSubnetId2
       Tags:
         - Key: Name
           Value: !Sub 'dbsubnet-lab12-${NombreParticipante}'

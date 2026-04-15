@@ -44,7 +44,7 @@ Antes de comenzar este laboratorio, asegúrese de contar con lo siguiente:
 - Acceso a la consola de AWS con las credenciales proporcionadas por el instructor
 - Región de AWS correcta configurada (será indicada por el instructor)
 - Su identificador de participante (`{nombre-participante}`) que utilizará como sufijo en todos los recursos que cree durante el laboratorio
-- Los valores de los parámetros de red preexistente proporcionados por el instructor (ID de VPC, IDs de subredes públicas, ID de subred privada, ID de subred de firewall, ID de Internet Gateway)
+- Los valores de los parámetros de red preexistente proporcionados por el instructor (ID de VPC, IDs de subredes públicas, IDs de subredes privadas en AZs diferentes, ID de subred de firewall, ID de Internet Gateway)
 - Laboratorio 1.1 completado (opcional, pero recomendado para familiaridad con la consola de AWS)
 
 
@@ -85,7 +85,8 @@ En este paso, desplegará la infraestructura del laboratorio de forma automatiza
    - **VpcId**: Seleccione el ID de la VPC indicado por el instructor (por ejemplo: `vpc-0abc123def456`)
    - **PublicSubnetIds**: Seleccione los IDs de las subredes públicas indicados por el instructor (mínimo 2 subredes en zonas de disponibilidad diferentes, requerido por el ALB)
    - **PrivateSubnetId**: Seleccione el ID de la subred privada indicado por el instructor
-   - **FirewallSubnetId**: Seleccione el ID de la subred de firewall indicado por el instructor
+   - **PrivateSubnetId2**: Seleccione el ID de la segunda subred privada indicado por el instructor (debe estar en una zona de disponibilidad diferente a la primera, requerido por RDS)
+   - **FirewallSubnetId**: Seleccione el ID de la subred dedicada para el firewall indicado por el instructor (subred exclusiva para Network Firewall, separada de las subredes públicas y privadas)
    - **InternetGatewayId**: Ingrese el ID del Internet Gateway indicado por el instructor (por ejemplo: `igw-0abc123def456`)
 
    > Estos valores corresponden a la infraestructura de red preexistente que es compartida entre todos los participantes. El instructor proporcionará estos valores al inicio del laboratorio. Si no los tiene, solicítelos antes de continuar.

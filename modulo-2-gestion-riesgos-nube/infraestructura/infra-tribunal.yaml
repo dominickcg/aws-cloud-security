@@ -1,0 +1,1259 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Plantilla del Participante - Lab 2: Gestión de Riesgos en la Nube con ISO 27005:2022.
+  Despliega la infraestructura de aplicación del Portal de Gestión Documental y Jurisdiccional
+  del Tribunal de Control Constitucional con vulnerabilidades intencionales para el laboratorio.
+
+# ============================================================
+# Parámetros
+# ============================================================
+
+Parameters:
+  NombreParticipante:
+    Type: String
+    Description: >-
+      Identificador único del participante. Se utiliza como sufijo en todos los
+      nombres de recursos desplegados. Solo letras minúsculas, números y guiones.
+    AllowedPattern: '^[a-z0-9-]+$'
+    ConstraintDescription: >-
+      El nombre del participante solo puede contener letras minúsculas, números y guiones.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: ID de la VPC compartida desplegada por el instructor.
+
+  PublicSubnet1Id:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID de la subred pública 1 (AZ-a) para el ALB.
+
+  PublicSubnet2Id:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID de la subred pública 2 (AZ-b) para el ALB.
+
+  PrivateSubnetEC2AId:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID de la subred privada para EC2 en AZ-a.
+
+  PrivateSubnetEC2BId:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID de la subred privada para EC2 en AZ-b.
+
+  PrivateSubnetRDSId:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID de la subred privada para RDS.
+
+  StagingBucketName:
+    Type: String
+    Description: Nombre del bucket S3 de staging del instructor con datos de ejemplo.
+
+  ContrasenaRDS:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: >-
+      Contraseña maestra para la instancia RDS MySQL. Mínimo 8 caracteres.
+
+Resources:
+  # ============================================================
+  # Security Groups
+  # ============================================================
+
+  SGLoadBalancer:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Security Group del ALB - ${NombreParticipante}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub 'sg-alb-${NombreParticipante}'
+
+  SGInstanciasEC2:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Security Group de instancias EC2 - ${NombreParticipante}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref SGLoadBalancer
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 3389
+          ToPort: 3389
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub 'sg-ec2-${NombreParticipante}'
+
+  SGBaseDatos:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Security Group de RDS - ${NombreParticipante}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref SGInstanciasEC2
+      Tags:
+        - Key: Name
+          Value: !Sub 'sg-rds-${NombreParticipante}'
+
+  # ============================================================
+  # Application Load Balancer
+  # ============================================================
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub 'alb-tribunal-${NombreParticipante}'
+      Type: application
+      Scheme: internet-facing
+      Subnets:
+        - !Ref PublicSubnet1Id
+        - !Ref PublicSubnet2Id
+      SecurityGroups:
+        - !Ref SGLoadBalancer
+      Tags:
+        - Key: Name
+          Value: !Sub 'alb-tribunal-${NombreParticipante}'
+
+  # ============================================================
+  # Target Group
+  # ============================================================
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    DependsOn:
+      - InstanciaEC2A
+      - InstanciaEC2B
+    Properties:
+      Name: !Sub 'tg-tribunal-${NombreParticipante}'
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VpcId
+      HealthCheckPort: '80'
+      HealthCheckPath: /
+      HealthyThresholdCount: 2
+      HealthCheckIntervalSeconds: 30
+      Targets:
+        - Id: !Ref InstanciaEC2A
+          Port: 80
+        - Id: !Ref InstanciaEC2B
+          Port: 80
+      Tags:
+        - Key: Name
+          Value: !Sub 'tg-tribunal-${NombreParticipante}'
+
+  # ============================================================
+  # Listener HTTP
+  # ============================================================
+
+  ListenerHTTP:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ============================================================
+  # RDS MySQL
+  # ============================================================
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub 'Subnet group para RDS - ${NombreParticipante}'
+      SubnetIds:
+        - !Ref PrivateSubnetRDSId
+        - !Ref PrivateSubnetEC2BId
+      Tags:
+        - Key: Name
+          Value: !Sub 'dbsubnet-tribunal-${NombreParticipante}'
+
+  LabDatabase:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: mysql
+      EngineVersion: '8.0'
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: 20
+      MasterUsername: admin
+      MasterUserPassword: !Ref ContrasenaRDS
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref SGBaseDatos
+      MultiAZ: false
+      StorageEncrypted: false
+      PubliclyAccessible: false
+      DBInstanceIdentifier: !Sub 'rds-tribunal-${NombreParticipante}'
+      Tags:
+        - Key: Name
+          Value: !Sub 'rds-tribunal-${NombreParticipante}'
+
+  # ============================================================
+  # Buckets S3
+  # ============================================================
+
+  BucketResoluciones:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'resoluciones-tribunal-${NombreParticipante}-${AWS::AccountId}'
+      ObjectLockEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub 'resoluciones-tribunal-${NombreParticipante}'
+
+  BucketDocumentos:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'documentos-tribunal-${NombreParticipante}-${AWS::AccountId}'
+      Tags:
+        - Key: Name
+          Value: !Sub 'documentos-tribunal-${NombreParticipante}'
+
+  BucketCloudTrail:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'cloudtrail-tribunal-${NombreParticipante}-${AWS::AccountId}'
+      Tags:
+        - Key: Name
+          Value: !Sub 'cloudtrail-tribunal-${NombreParticipante}'
+
+  BucketCloudTrailPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketCloudTrail
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !Sub 'arn:aws:s3:::${BucketCloudTrail}'
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub 'arn:aws:s3:::${BucketCloudTrail}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+                s3:x-amz-acl: bucket-owner-full-control
+
+  # ============================================================
+  # CloudTrail
+  # ============================================================
+
+  TrailTribunal:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: BucketCloudTrailPolicy
+    Properties:
+      TrailName: !Sub 'trail-tribunal-${NombreParticipante}'
+      S3BucketName: !Ref BucketCloudTrail
+      IsLogging: true
+      IsMultiRegionTrail: false
+      Tags:
+        - Key: Name
+          Value: !Sub 'trail-tribunal-${NombreParticipante}'
+
+  # ============================================================
+  # KMS Key
+  # ============================================================
+
+  KMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Clave KMS para cifrado y firma digital de documentos del Tribunal
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowRootFullAccess
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub 'kms-tribunal-${NombreParticipante}'
+
+  # ============================================================
+  # Lambda de Firma Digital
+  # ============================================================
+
+  LambdaFirmaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'lambda-firma-role-${NombreParticipante}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaFirmaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: kms:Sign
+                Resource: !GetAtt KMSKey.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${BucketResoluciones}/*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: 'arn:aws:logs:*:*:*'
+      Tags:
+        - Key: Name
+          Value: !Sub 'lambda-firma-role-${NombreParticipante}'
+
+  LambdaFirmaDigital:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'firma-digital-${NombreParticipante}'
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt LambdaFirmaRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import base64
+          import hashlib
+          from datetime import datetime, timezone
+
+          def handler(event, context):
+              kms = boto3.client('kms')
+              s3 = boto3.client('s3')
+              key_id = __import__('os').environ['KMS_KEY_ID']
+              bucket = __import__('os').environ['BUCKET_NAME']
+              doc_key = event.get('document_key', '')
+              bucket_name = event.get('bucket_name', bucket)
+              obj = s3.get_object(Bucket=bucket_name, Key=doc_key)
+              content = obj['Body'].read()
+              digest = hashlib.sha256(content).digest()
+              response = kms.sign(
+                  KeyId=key_id,
+                  Message=digest,
+                  MessageType='DIGEST',
+                  SigningAlgorithm='RSASSA_PKCS1_V1_5_SHA_256'
+              )
+              signature = base64.b64encode(response['Signature']).decode('utf-8')
+              return {
+                  'statusCode': 200,
+                  'body': json.dumps({
+                      'signature': signature,
+                      'timestamp': datetime.now(timezone.utc).isoformat(),
+                      'key_id': key_id,
+                      'document_key': doc_key
+                  })
+              }
+      Environment:
+        Variables:
+          KMS_KEY_ID: !Ref KMSKey
+          BUCKET_NAME: !Ref BucketResoluciones
+      Tags:
+        - Key: Name
+          Value: !Sub 'firma-digital-${NombreParticipante}'
+
+  # ============================================================
+  # IAM Role y Instance Profile para EC2
+  # ============================================================
+
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'ec2-tribunal-role-${NombreParticipante}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: EC2TribunalPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${BucketResoluciones}'
+                  - !Sub 'arn:aws:s3:::${BucketResoluciones}/*'
+                  - !Sub 'arn:aws:s3:::${BucketDocumentos}'
+                  - !Sub 'arn:aws:s3:::${BucketDocumentos}/*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub 'ec2-tribunal-role-${NombreParticipante}'
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  # ============================================================
+  # Instancias EC2
+  # ============================================================
+
+  InstanciaEC2A:
+    Type: AWS::EC2::Instance
+    DependsOn: LabDatabase
+    Properties:
+      ImageId: resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+      InstanceType: t2.micro
+      SubnetId: !Ref PrivateSubnetEC2AId
+      SecurityGroupIds:
+        - !Ref SGInstanciasEC2
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            set -e
+
+            # Variables inyectadas por CloudFormation
+            DB_HOST="${LabDatabase.Endpoint.Address}"
+            DB_USER="admin"
+            DB_PASS="${ContrasenaRDS}"
+            DB_NAME="tribunal"
+            BUCKET_RESOLUCIONES="${BucketResoluciones}"
+            BUCKET_DOCUMENTOS="${BucketDocumentos}"
+            REGION="${AWS::Region}"
+
+            # Instalar dependencias
+            dnf install -y httpd php php-mysqli mariadb105 python3-pip
+
+            # Verificar AWS CLI disponible
+            which aws || dnf install -y aws-cli
+
+            # Instalar paquetes Python con vulnerabilidades conocidas (para deteccion por Inspector)
+            pip3 install urllib3==1.26.5 requests==2.25.1 cryptography==3.3.2 2>/dev/null || true
+
+            # Escribir archivo de credencial en texto plano (vulnerabilidad intencional)
+            cat > /var/www/html/db-config.php << 'DBCFG'
+            <?php
+            DBCFG
+            cat >> /var/www/html/db-config.php << DBCFGVARS
+            \$db_host = "$DB_HOST";
+            \$db_user = "$DB_USER";
+            \$db_pass = "$DB_PASS";
+            \$db_name = "$DB_NAME";
+            \$bucket_resoluciones = "$BUCKET_RESOLUCIONES";
+            \$bucket_documentos = "$BUCKET_DOCUMENTOS";
+            \$region = "$REGION";
+            ?>
+            DBCFGVARS
+
+            # Crear endpoint de descarga con presigned URL via AWS CLI
+            cat > /var/www/html/download.php << 'DLPHP'
+            <?php
+            header('Content-Type: text/html; charset=UTF-8');
+            require_once 'db-config.php';
+            $key = isset($_GET['key']) ? $_GET['key'] : '';
+            if (empty($key) || preg_match('/[^a-zA-Z0-9\-_\.\/]/', $key)) {
+                http_response_code(400);
+                echo 'Solicitud no válida.';
+                exit;
+            }
+            $cmd = sprintf(
+                'aws s3 presign s3://%s/%s --expires-in 300 --region %s 2>&1',
+                $bucket_resoluciones,
+                $key,
+                escapeshellarg($region)
+            );
+            $url = trim(shell_exec($cmd));
+            if (empty($url) || strpos($url, 'http') !== 0) {
+                http_response_code(500);
+                echo 'No se pudo generar el enlace de descarga.';
+                exit;
+            }
+            header('Location: ' . $url);
+            exit;
+            ?>
+            DLPHP
+
+            # Crear aplicación PHP del portal ciudadano
+            cat > /var/www/html/index.php << 'PHPAPP'
+            <?php
+            header('Content-Type: text/html; charset=UTF-8');
+            require_once 'db-config.php';
+            $conn = new mysqli($db_host, $db_user, $db_pass, $db_name);
+            $conn->set_charset('utf8mb4');
+            $keyword = isset($_GET['keyword']) ? trim($_GET['keyword']) : '';
+            if (!empty($keyword)) {
+                $stmt = $conn->prepare("SELECT id, titulo, fecha, tipo_proceso, estado, documento_s3_key FROM resoluciones WHERE titulo LIKE ? OR tipo_proceso LIKE ? ORDER BY fecha DESC");
+                $search = "%$keyword%";
+                $stmt->bind_param("ss", $search, $search);
+                $stmt->execute();
+                $results = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+                $stmt->close();
+            } else {
+                $res = $conn->query("SELECT id, titulo, fecha, tipo_proceso, estado, documento_s3_key FROM resoluciones ORDER BY fecha DESC");
+                $results = $res->fetch_all(MYSQLI_ASSOC);
+            }
+            ?>
+            <!DOCTYPE html>
+            <html lang="es">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>Tribunal de Control Constitucional</title>
+                <style>
+                    * { margin: 0; padding: 0; box-sizing: border-box; }
+                    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f4f6f9; color: #333; }
+                    .header { background: linear-gradient(135deg, #1a237e 0%, #283593 100%); color: white; padding: 2rem 0; text-align: center; box-shadow: 0 2px 10px rgba(0,0,0,0.3); }
+                    .header h1 { font-size: 1.8rem; font-weight: 700; letter-spacing: 1px; }
+                    .header p { font-size: 1rem; opacity: 0.9; margin-top: 0.3rem; }
+                    .gold-bar { height: 4px; background: linear-gradient(90deg, #c9a84c, #f0d78c, #c9a84c); }
+                    .container { max-width: 1100px; margin: 2rem auto; padding: 0 1.5rem; }
+                    .search-box { background: white; border-radius: 8px; padding: 1.5rem; box-shadow: 0 1px 6px rgba(0,0,0,0.1); margin-bottom: 1.5rem; }
+                    .search-box form { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+                    .search-box label { font-weight: 600; color: #1a237e; white-space: nowrap; }
+                    .search-box input[type="text"] { flex: 1; min-width: 200px; padding: 0.6rem 1rem; border: 2px solid #ddd; border-radius: 6px; font-size: 0.95rem; transition: border-color 0.2s; }
+                    .search-box input[type="text"]:focus { outline: none; border-color: #1a237e; }
+                    .search-box button { background: #1a237e; color: white; border: none; padding: 0.6rem 1.5rem; border-radius: 6px; font-size: 0.95rem; cursor: pointer; transition: background 0.2s; }
+                    .search-box button:hover { background: #283593; }
+                    .results-info { color: #666; margin-bottom: 1rem; font-size: 0.9rem; }
+                    table { width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 6px rgba(0,0,0,0.1); }
+                    thead { background: #1a237e; color: white; }
+                    th { padding: 0.85rem 1rem; text-align: left; font-weight: 600; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.5px; }
+                    td { padding: 0.75rem 1rem; border-bottom: 1px solid #eee; font-size: 0.9rem; }
+                    tr:hover { background: #f8f9ff; }
+                    .badge { display: inline-block; padding: 0.25rem 0.6rem; border-radius: 12px; font-size: 0.75rem; font-weight: 600; }
+                    .badge-publicada { background: #e8f5e9; color: #2e7d32; }
+                    .badge-firmada { background: #e3f2fd; color: #1565c0; }
+                    .badge-archivada { background: #f3e5f5; color: #7b1fa2; }
+                    .badge-revision { background: #fff3e0; color: #e65100; }
+                    .btn-download { display: inline-block; background: #c9a84c; color: white; padding: 0.3rem 0.8rem; border-radius: 4px; text-decoration: none; font-size: 0.8rem; font-weight: 600; transition: background 0.2s; }
+                    .btn-download:hover { background: #b8972e; }
+                    .no-doc { color: #999; font-size: 0.8rem; }
+                    .footer { text-align: center; padding: 2rem; color: #999; font-size: 0.8rem; margin-top: 2rem; border-top: 1px solid #ddd; }
+                    .stats { display: flex; gap: 1rem; margin-bottom: 1.5rem; flex-wrap: wrap; }
+                    .stat-card { flex: 1; min-width: 140px; background: white; border-radius: 8px; padding: 1rem; text-align: center; box-shadow: 0 1px 6px rgba(0,0,0,0.1); }
+                    .stat-card .number { font-size: 1.8rem; font-weight: 700; color: #1a237e; }
+                    .stat-card .label { font-size: 0.8rem; color: #666; margin-top: 0.2rem; }
+                    @media (max-width: 768px) { .search-box form { flex-direction: column; } .search-box input[type="text"] { width: 100%; } }
+                </style>
+            </head>
+            <body>
+                <div class="header">
+                    <h1>Tribunal de Control Constitucional</h1>
+                    <p>Portal de Gesti&oacute;n Documental y Jurisdiccional</p>
+                </div>
+                <div class="gold-bar"></div>
+                <div class="container">
+                    <div class="stats">
+                        <div class="stat-card">
+                            <div class="number"><?php echo count($results); ?></div>
+                            <div class="label">Resoluciones<?php echo !empty($keyword) ? ' encontradas' : ' registradas'; ?></div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="number"><?php echo count(array_filter($results, function($r) { return !empty($r['documento_s3_key']); })); ?></div>
+                            <div class="label">Con documento digital</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="number"><?php echo count(array_filter($results, function($r) { return $r['estado'] === 'Publicada'; })); ?></div>
+                            <div class="label">Publicadas</div>
+                        </div>
+                    </div>
+                    <div class="search-box">
+                        <form method="GET" action="/">
+                            <label for="keyword">Buscar:</label>
+                            <input type="text" id="keyword" name="keyword" value="<?php echo htmlspecialchars($keyword); ?>" placeholder="T&iacute;tulo, tipo de proceso...">
+                            <button type="submit">Buscar</button>
+                            <?php if (!empty($keyword)): ?>
+                            <a href="/" style="color:#1a237e;text-decoration:none;font-size:0.9rem;">Limpiar</a>
+                            <?php endif; ?>
+                        </form>
+                    </div>
+                    <?php if (!empty($keyword)): ?>
+                    <div class="results-info"><?php echo count($results); ?> resultado(s) para: <strong><?php echo htmlspecialchars($keyword); ?></strong></div>
+                    <?php endif; ?>
+                    <?php if (!empty($results)): ?>
+                    <table>
+                        <thead>
+                            <tr><th>T&iacute;tulo</th><th>Fecha</th><th>Tipo de Proceso</th><th>Estado</th><th>Documento</th></tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($results as $row):
+                                $estado = $row['estado'];
+                                $badgeClass = 'badge-revision';
+                                if ($estado === 'Publicada') $badgeClass = 'badge-publicada';
+                                elseif ($estado === 'Firmada') $badgeClass = 'badge-firmada';
+                                elseif ($estado === 'Archivada') $badgeClass = 'badge-archivada';
+                            ?>
+                            <tr>
+                                <td><strong><?php echo htmlspecialchars($row['titulo']); ?></strong></td>
+                                <td><?php echo htmlspecialchars($row['fecha']); ?></td>
+                                <td><?php echo htmlspecialchars($row['tipo_proceso']); ?></td>
+                                <td><span class="badge <?php echo $badgeClass; ?>"><?php echo htmlspecialchars($estado); ?></span></td>
+                                <td>
+                                    <?php if (!empty($row['documento_s3_key'])): ?>
+                                    <a class="btn-download" href="/download.php?key=<?php echo urlencode($row['documento_s3_key']); ?>">Descargar</a>
+                                    <?php else: ?>
+                                    <span class="no-doc">No disponible</span>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                    <?php elseif (!empty($keyword)): ?>
+                    <p style="text-align:center;color:#666;padding:2rem;">No se encontraron resoluciones para: <strong><?php echo htmlspecialchars($keyword); ?></strong></p>
+                    <?php endif; ?>
+                </div>
+                <div class="footer">
+                    Portal de Gesti&oacute;n Documental y Jurisdiccional &mdash; Tribunal de Control Constitucional<br>
+                    Sistema de consulta p&uacute;blica de resoluciones y sentencias
+                </div>
+            </body>
+            </html>
+            PHPAPP
+
+            # Crear base de datos y tablas en RDS
+            mysql -h "$DB_HOST" -u "$DB_USER" -p"$DB_PASS" << 'SQLEOF'
+            CREATE DATABASE IF NOT EXISTS tribunal;
+            USE tribunal;
+            CREATE TABLE IF NOT EXISTS resoluciones (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                titulo VARCHAR(255) NOT NULL,
+                fecha DATE NOT NULL,
+                tipo_proceso VARCHAR(100) NOT NULL,
+                estado VARCHAR(50) NOT NULL,
+                documento_s3_key VARCHAR(255),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT IGNORE INTO resoluciones (id, titulo, fecha, tipo_proceso, estado, documento_s3_key) VALUES
+            (1, 'Resolución 001-2024-TC', '2024-03-15', 'Inconstitucionalidad', 'Publicada', 'resoluciones/resolucion-001-2024.pdf'),
+            (2, 'Resolución 002-2024-TC', '2024-04-22', 'Hábeas Corpus', 'Firmada', 'resoluciones/resolucion-002-2024.pdf'),
+            (3, 'Sentencia 1996-001-TC', '1996-07-10', 'Amparo', 'Archivada', 'sentencias/sentencia-historica-1996.pdf'),
+            (4, 'Resolución 003-2024-TC', '2024-05-10', 'Hábeas Data', 'En revisión', NULL),
+            (5, 'Resolución 004-2024-TC', '2024-06-01', 'Cumplimiento', 'Publicada', NULL),
+            (6, 'Resolución 005-2023-TC', '2023-11-20', 'Conflicto Competencial', 'Archivada', NULL),
+            (7, 'Resolución 006-2024-TC', '2024-07-15', 'Inconstitucionalidad', 'Firmada', NULL),
+            (8, 'Sentencia 2023-002-TC', '2023-09-05', 'Amparo', 'Publicada', NULL);
+            SQLEOF
+
+            # Iniciar y habilitar httpd
+            systemctl start httpd
+            systemctl enable httpd
+      Tags:
+        - Key: Name
+          Value: !Sub 'ec2-tribunal-a-${NombreParticipante}'
+
+  InstanciaEC2B:
+    Type: AWS::EC2::Instance
+    DependsOn: LabDatabase
+    Properties:
+      ImageId: resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+      InstanceType: t2.micro
+      SubnetId: !Ref PrivateSubnetEC2BId
+      SecurityGroupIds:
+        - !Ref SGInstanciasEC2
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            set -e
+
+            # Variables inyectadas por CloudFormation
+            DB_HOST="${LabDatabase.Endpoint.Address}"
+            DB_USER="admin"
+            DB_PASS="${ContrasenaRDS}"
+            DB_NAME="tribunal"
+            BUCKET_RESOLUCIONES="${BucketResoluciones}"
+            BUCKET_DOCUMENTOS="${BucketDocumentos}"
+            REGION="${AWS::Region}"
+
+            # Instalar dependencias
+            dnf install -y httpd php php-mysqli mariadb105 python3-pip
+
+            # Verificar AWS CLI disponible
+            which aws || dnf install -y aws-cli
+
+            # Instalar paquetes Python con vulnerabilidades conocidas (para deteccion por Inspector)
+            pip3 install urllib3==1.26.5 requests==2.25.1 cryptography==3.3.2 2>/dev/null || true
+
+            # Escribir archivo de credencial en texto plano (vulnerabilidad intencional)
+            cat > /var/www/html/db-config.php << 'DBCFG'
+            <?php
+            DBCFG
+            cat >> /var/www/html/db-config.php << DBCFGVARS
+            \$db_host = "$DB_HOST";
+            \$db_user = "$DB_USER";
+            \$db_pass = "$DB_PASS";
+            \$db_name = "$DB_NAME";
+            \$bucket_resoluciones = "$BUCKET_RESOLUCIONES";
+            \$bucket_documentos = "$BUCKET_DOCUMENTOS";
+            \$region = "$REGION";
+            ?>
+            DBCFGVARS
+
+            # Crear endpoint de descarga con presigned URL via AWS CLI
+            cat > /var/www/html/download.php << 'DLPHP'
+            <?php
+            header('Content-Type: text/html; charset=UTF-8');
+            require_once 'db-config.php';
+            $key = isset($_GET['key']) ? $_GET['key'] : '';
+            if (empty($key) || preg_match('/[^a-zA-Z0-9\-_\.\/]/', $key)) {
+                http_response_code(400);
+                echo 'Solicitud no válida.';
+                exit;
+            }
+            $cmd = sprintf(
+                'aws s3 presign s3://%s/%s --expires-in 300 --region %s 2>&1',
+                $bucket_resoluciones,
+                $key,
+                escapeshellarg($region)
+            );
+            $url = trim(shell_exec($cmd));
+            if (empty($url) || strpos($url, 'http') !== 0) {
+                http_response_code(500);
+                echo 'No se pudo generar el enlace de descarga.';
+                exit;
+            }
+            header('Location: ' . $url);
+            exit;
+            ?>
+            DLPHP
+
+            # Crear aplicación PHP del portal ciudadano
+            cat > /var/www/html/index.php << 'PHPAPP'
+            <?php
+            header('Content-Type: text/html; charset=UTF-8');
+            require_once 'db-config.php';
+            $conn = new mysqli($db_host, $db_user, $db_pass, $db_name);
+            $conn->set_charset('utf8mb4');
+            $keyword = isset($_GET['keyword']) ? trim($_GET['keyword']) : '';
+            if (!empty($keyword)) {
+                $stmt = $conn->prepare("SELECT id, titulo, fecha, tipo_proceso, estado, documento_s3_key FROM resoluciones WHERE titulo LIKE ? OR tipo_proceso LIKE ? ORDER BY fecha DESC");
+                $search = "%$keyword%";
+                $stmt->bind_param("ss", $search, $search);
+                $stmt->execute();
+                $results = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+                $stmt->close();
+            } else {
+                $res = $conn->query("SELECT id, titulo, fecha, tipo_proceso, estado, documento_s3_key FROM resoluciones ORDER BY fecha DESC");
+                $results = $res->fetch_all(MYSQLI_ASSOC);
+            }
+            ?>
+            <!DOCTYPE html>
+            <html lang="es">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>Tribunal de Control Constitucional</title>
+                <style>
+                    * { margin: 0; padding: 0; box-sizing: border-box; }
+                    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f4f6f9; color: #333; }
+                    .header { background: linear-gradient(135deg, #1a237e 0%, #283593 100%); color: white; padding: 2rem 0; text-align: center; box-shadow: 0 2px 10px rgba(0,0,0,0.3); }
+                    .header h1 { font-size: 1.8rem; font-weight: 700; letter-spacing: 1px; }
+                    .header p { font-size: 1rem; opacity: 0.9; margin-top: 0.3rem; }
+                    .gold-bar { height: 4px; background: linear-gradient(90deg, #c9a84c, #f0d78c, #c9a84c); }
+                    .container { max-width: 1100px; margin: 2rem auto; padding: 0 1.5rem; }
+                    .search-box { background: white; border-radius: 8px; padding: 1.5rem; box-shadow: 0 1px 6px rgba(0,0,0,0.1); margin-bottom: 1.5rem; }
+                    .search-box form { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+                    .search-box label { font-weight: 600; color: #1a237e; white-space: nowrap; }
+                    .search-box input[type="text"] { flex: 1; min-width: 200px; padding: 0.6rem 1rem; border: 2px solid #ddd; border-radius: 6px; font-size: 0.95rem; transition: border-color 0.2s; }
+                    .search-box input[type="text"]:focus { outline: none; border-color: #1a237e; }
+                    .search-box button { background: #1a237e; color: white; border: none; padding: 0.6rem 1.5rem; border-radius: 6px; font-size: 0.95rem; cursor: pointer; transition: background 0.2s; }
+                    .search-box button:hover { background: #283593; }
+                    .results-info { color: #666; margin-bottom: 1rem; font-size: 0.9rem; }
+                    table { width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 6px rgba(0,0,0,0.1); }
+                    thead { background: #1a237e; color: white; }
+                    th { padding: 0.85rem 1rem; text-align: left; font-weight: 600; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.5px; }
+                    td { padding: 0.75rem 1rem; border-bottom: 1px solid #eee; font-size: 0.9rem; }
+                    tr:hover { background: #f8f9ff; }
+                    .badge { display: inline-block; padding: 0.25rem 0.6rem; border-radius: 12px; font-size: 0.75rem; font-weight: 600; }
+                    .badge-publicada { background: #e8f5e9; color: #2e7d32; }
+                    .badge-firmada { background: #e3f2fd; color: #1565c0; }
+                    .badge-archivada { background: #f3e5f5; color: #7b1fa2; }
+                    .badge-revision { background: #fff3e0; color: #e65100; }
+                    .btn-download { display: inline-block; background: #c9a84c; color: white; padding: 0.3rem 0.8rem; border-radius: 4px; text-decoration: none; font-size: 0.8rem; font-weight: 600; transition: background 0.2s; }
+                    .btn-download:hover { background: #b8972e; }
+                    .no-doc { color: #999; font-size: 0.8rem; }
+                    .footer { text-align: center; padding: 2rem; color: #999; font-size: 0.8rem; margin-top: 2rem; border-top: 1px solid #ddd; }
+                    .stats { display: flex; gap: 1rem; margin-bottom: 1.5rem; flex-wrap: wrap; }
+                    .stat-card { flex: 1; min-width: 140px; background: white; border-radius: 8px; padding: 1rem; text-align: center; box-shadow: 0 1px 6px rgba(0,0,0,0.1); }
+                    .stat-card .number { font-size: 1.8rem; font-weight: 700; color: #1a237e; }
+                    .stat-card .label { font-size: 0.8rem; color: #666; margin-top: 0.2rem; }
+                    @media (max-width: 768px) { .search-box form { flex-direction: column; } .search-box input[type="text"] { width: 100%; } }
+                </style>
+            </head>
+            <body>
+                <div class="header">
+                    <h1>Tribunal de Control Constitucional</h1>
+                    <p>Portal de Gesti&oacute;n Documental y Jurisdiccional</p>
+                </div>
+                <div class="gold-bar"></div>
+                <div class="container">
+                    <div class="stats">
+                        <div class="stat-card">
+                            <div class="number"><?php echo count($results); ?></div>
+                            <div class="label">Resoluciones<?php echo !empty($keyword) ? ' encontradas' : ' registradas'; ?></div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="number"><?php echo count(array_filter($results, function($r) { return !empty($r['documento_s3_key']); })); ?></div>
+                            <div class="label">Con documento digital</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="number"><?php echo count(array_filter($results, function($r) { return $r['estado'] === 'Publicada'; })); ?></div>
+                            <div class="label">Publicadas</div>
+                        </div>
+                    </div>
+                    <div class="search-box">
+                        <form method="GET" action="/">
+                            <label for="keyword">Buscar:</label>
+                            <input type="text" id="keyword" name="keyword" value="<?php echo htmlspecialchars($keyword); ?>" placeholder="T&iacute;tulo, tipo de proceso...">
+                            <button type="submit">Buscar</button>
+                            <?php if (!empty($keyword)): ?>
+                            <a href="/" style="color:#1a237e;text-decoration:none;font-size:0.9rem;">Limpiar</a>
+                            <?php endif; ?>
+                        </form>
+                    </div>
+                    <?php if (!empty($keyword)): ?>
+                    <div class="results-info"><?php echo count($results); ?> resultado(s) para: <strong><?php echo htmlspecialchars($keyword); ?></strong></div>
+                    <?php endif; ?>
+                    <?php if (!empty($results)): ?>
+                    <table>
+                        <thead>
+                            <tr><th>T&iacute;tulo</th><th>Fecha</th><th>Tipo de Proceso</th><th>Estado</th><th>Documento</th></tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($results as $row):
+                                $estado = $row['estado'];
+                                $badgeClass = 'badge-revision';
+                                if ($estado === 'Publicada') $badgeClass = 'badge-publicada';
+                                elseif ($estado === 'Firmada') $badgeClass = 'badge-firmada';
+                                elseif ($estado === 'Archivada') $badgeClass = 'badge-archivada';
+                            ?>
+                            <tr>
+                                <td><strong><?php echo htmlspecialchars($row['titulo']); ?></strong></td>
+                                <td><?php echo htmlspecialchars($row['fecha']); ?></td>
+                                <td><?php echo htmlspecialchars($row['tipo_proceso']); ?></td>
+                                <td><span class="badge <?php echo $badgeClass; ?>"><?php echo htmlspecialchars($estado); ?></span></td>
+                                <td>
+                                    <?php if (!empty($row['documento_s3_key'])): ?>
+                                    <a class="btn-download" href="/download.php?key=<?php echo urlencode($row['documento_s3_key']); ?>">Descargar</a>
+                                    <?php else: ?>
+                                    <span class="no-doc">No disponible</span>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                    <?php elseif (!empty($keyword)): ?>
+                    <p style="text-align:center;color:#666;padding:2rem;">No se encontraron resoluciones para: <strong><?php echo htmlspecialchars($keyword); ?></strong></p>
+                    <?php endif; ?>
+                </div>
+                <div class="footer">
+                    Portal de Gesti&oacute;n Documental y Jurisdiccional &mdash; Tribunal de Control Constitucional<br>
+                    Sistema de consulta p&uacute;blica de resoluciones y sentencias
+                </div>
+            </body>
+            </html>
+            PHPAPP
+
+            # Crear base de datos y tablas en RDS
+            mysql -h "$DB_HOST" -u "$DB_USER" -p"$DB_PASS" << 'SQLEOF'
+            CREATE DATABASE IF NOT EXISTS tribunal;
+            USE tribunal;
+            CREATE TABLE IF NOT EXISTS resoluciones (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                titulo VARCHAR(255) NOT NULL,
+                fecha DATE NOT NULL,
+                tipo_proceso VARCHAR(100) NOT NULL,
+                estado VARCHAR(50) NOT NULL,
+                documento_s3_key VARCHAR(255),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT IGNORE INTO resoluciones (id, titulo, fecha, tipo_proceso, estado, documento_s3_key) VALUES
+            (1, 'Resolución 001-2024-TC', '2024-03-15', 'Inconstitucionalidad', 'Publicada', 'resoluciones/resolucion-001-2024.pdf'),
+            (2, 'Resolución 002-2024-TC', '2024-04-22', 'Hábeas Corpus', 'Firmada', 'resoluciones/resolucion-002-2024.pdf'),
+            (3, 'Sentencia 1996-001-TC', '1996-07-10', 'Amparo', 'Archivada', 'sentencias/sentencia-historica-1996.pdf'),
+            (4, 'Resolución 003-2024-TC', '2024-05-10', 'Hábeas Data', 'En revisión', NULL),
+            (5, 'Resolución 004-2024-TC', '2024-06-01', 'Cumplimiento', 'Publicada', NULL),
+            (6, 'Resolución 005-2023-TC', '2023-11-20', 'Conflicto Competencial', 'Archivada', NULL),
+            (7, 'Resolución 006-2024-TC', '2024-07-15', 'Inconstitucionalidad', 'Firmada', NULL),
+            (8, 'Sentencia 2023-002-TC', '2023-09-05', 'Amparo', 'Publicada', NULL);
+            SQLEOF
+
+            # Iniciar y habilitar httpd
+            systemctl start httpd
+            systemctl enable httpd
+      Tags:
+        - Key: Name
+          Value: !Sub 'ec2-tribunal-b-${NombreParticipante}'
+
+  # ============================================================
+  # Custom Resources - Rol IAM para Lambda
+  # ============================================================
+
+  CustomResourceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'custom-resource-role-${NombreParticipante}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CustomResourcePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: S3Permissions
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                  - s3:DeleteObject
+                  - s3:ListBucketVersions
+                  - s3:DeleteObjectVersion
+                Resource:
+                  - !Sub 'arn:aws:s3:::${BucketResoluciones}'
+                  - !Sub 'arn:aws:s3:::${BucketResoluciones}/*'
+                  - !Sub 'arn:aws:s3:::${BucketDocumentos}'
+                  - !Sub 'arn:aws:s3:::${BucketDocumentos}/*'
+                  - !Sub 'arn:aws:s3:::${BucketCloudTrail}'
+                  - !Sub 'arn:aws:s3:::${BucketCloudTrail}/*'
+                  - !Sub 'arn:aws:s3:::${StagingBucketName}'
+                  - !Sub 'arn:aws:s3:::${StagingBucketName}/*'
+              - Sid: CloudWatchLogsPermissions
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: 'arn:aws:logs:*:*:*'
+      Tags:
+        - Key: Name
+          Value: !Sub 'custom-resource-role-${NombreParticipante}'
+
+  # ============================================================
+  # Custom Resources - Funcion Lambda
+  # ============================================================
+
+  CustomResourceFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'custom-resource-${NombreParticipante}'
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt CustomResourceRole.Arn
+      Code:
+        ZipFile: |
+          """
+          Lambda de Custom Resources para la plantilla del participante.
+
+          Soporta las siguientes operaciones (determinadas por ResourceProperties.ResourceType):
+          - S3DataCopier: Copia datos del bucket staging a los buckets del participante (Create).
+          - S3BucketEmptier: Vacia todos los buckets S3 del participante (Delete).
+
+          Envía respuesta SUCCESS/FAILED a CloudFormation via cfn-response URL.
+          """
+
+          import json
+          import logging
+          import urllib.request
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          SUCCESS = "SUCCESS"
+          FAILED = "FAILED"
+
+
+          def cfn_send_response(event, context, status, reason="", data=None, physical_resource_id=None):
+              response_body = {
+                  "Status": status,
+                  "Reason": reason or f"Ver logs en CloudWatch: {context.log_group_name}/{context.log_stream_name}",
+                  "PhysicalResourceId": physical_resource_id or context.log_stream_name,
+                  "StackId": event.get("StackId", ""),
+                  "RequestId": event.get("RequestId", ""),
+                  "LogicalResourceId": event.get("LogicalResourceId", ""),
+                  "NoEcho": False,
+                  "Data": data or {},
+              }
+              json_body = json.dumps(response_body).encode("utf-8")
+              response_url = event.get("ResponseURL", "")
+              if not response_url:
+                  logger.warning("No se encontro ResponseURL en el evento.")
+                  return
+              try:
+                  req = urllib.request.Request(response_url, data=json_body, headers={"Content-Type": ""}, method="PUT")
+                  with urllib.request.urlopen(req) as resp:
+                      logger.info("Respuesta enviada a CloudFormation: %s %s", resp.status, resp.reason)
+              except Exception as e:
+                  logger.error("Error al enviar respuesta a CloudFormation: %s", str(e))
+
+
+          def handle_s3_data_copier(event):
+              properties = event.get("ResourceProperties", {})
+              staging_bucket = properties.get("StagingBucketName", "")
+              bucket_resoluciones = properties.get("BucketResoluciones", "")
+              bucket_documentos = properties.get("BucketDocumentos", "")
+
+              if not staging_bucket or not bucket_resoluciones or not bucket_documentos:
+                  return FAILED, "Faltan propiedades requeridas: StagingBucketName, BucketResoluciones, BucketDocumentos"
+
+              s3 = boto3.client("s3")
+              copied = 0
+
+              try:
+                  prefix = "datos-ejemplo/"
+                  response = s3.list_objects_v2(Bucket=staging_bucket, Prefix=prefix)
+                  objects = response.get("Contents", [])
+
+                  for obj in objects:
+                      source_key = obj["Key"]
+                      dest_key = source_key[len(prefix):]
+                      if not dest_key:
+                          continue
+                      copy_source = {"Bucket": staging_bucket, "Key": source_key}
+
+                      if dest_key.startswith("resoluciones/") or dest_key.startswith("sentencias/"):
+                          s3.copy_object(Bucket=bucket_resoluciones, CopySource=copy_source, Key=dest_key)
+                          copied += 1
+                          logger.info("Copiado %s -> %s/%s", source_key, bucket_resoluciones, dest_key)
+                      elif dest_key == "recurrentes.csv":
+                          s3.copy_object(Bucket=bucket_documentos, CopySource=copy_source, Key=dest_key)
+                          copied += 1
+                          logger.info("Copiado %s -> %s/%s", source_key, bucket_documentos, dest_key)
+
+                  return SUCCESS, f"{copied} objetos copiados exitosamente"
+              except Exception as e:
+                  logger.error("Error al copiar datos: %s", str(e))
+                  return FAILED, f"Error al copiar datos: {str(e)}"
+
+
+          def handle_s3_bucket_emptier(event):
+              properties = event.get("ResourceProperties", {})
+              buckets = [
+                  properties.get("BucketResoluciones", ""),
+                  properties.get("BucketDocumentos", ""),
+                  properties.get("BucketCloudTrail", ""),
+              ]
+
+              s3 = boto3.client("s3")
+              total_deleted = 0
+
+              try:
+                  for bucket_name in buckets:
+                      if not bucket_name:
+                          continue
+
+                      # Eliminar todas las versiones de objetos
+                      try:
+                          versions_response = s3.list_object_versions(Bucket=bucket_name)
+
+                          versions = versions_response.get("Versions", [])
+                          delete_markers = versions_response.get("DeleteMarkers", [])
+
+                          objects_to_delete = []
+                          for v in versions:
+                              objects_to_delete.append({"Key": v["Key"], "VersionId": v["VersionId"]})
+                          for dm in delete_markers:
+                              objects_to_delete.append({"Key": dm["Key"], "VersionId": dm["VersionId"]})
+
+                          while objects_to_delete:
+                              batch = objects_to_delete[:1000]
+                              objects_to_delete = objects_to_delete[1000:]
+                              try:
+                                  s3.delete_objects(Bucket=bucket_name, Delete={"Objects": batch, "Quiet": True})
+                                  total_deleted += len(batch)
+                              except Exception as del_err:
+                                  logger.warning("Error al eliminar batch en %s: %s", bucket_name, str(del_err))
+
+                          # Continuar si hay mas versiones (paginacion)
+                          while versions_response.get("IsTruncated", False):
+                              kwargs = {"Bucket": bucket_name}
+                              if "NextKeyMarker" in versions_response:
+                                  kwargs["KeyMarker"] = versions_response["NextKeyMarker"]
+                              if "NextVersionIdMarker" in versions_response:
+                                  kwargs["VersionIdMarker"] = versions_response["NextVersionIdMarker"]
+                              versions_response = s3.list_object_versions(**kwargs)
+
+                              versions = versions_response.get("Versions", [])
+                              delete_markers = versions_response.get("DeleteMarkers", [])
+
+                              objects_to_delete = []
+                              for v in versions:
+                                  objects_to_delete.append({"Key": v["Key"], "VersionId": v["VersionId"]})
+                              for dm in delete_markers:
+                                  objects_to_delete.append({"Key": dm["Key"], "VersionId": dm["VersionId"]})
+
+                              while objects_to_delete:
+                                  batch = objects_to_delete[:1000]
+                                  objects_to_delete = objects_to_delete[1000:]
+                                  try:
+                                      s3.delete_objects(Bucket=bucket_name, Delete={"Objects": batch, "Quiet": True})
+                                      total_deleted += len(batch)
+                                  except Exception as del_err:
+                                      logger.warning("Error al eliminar batch en %s: %s", bucket_name, str(del_err))
+
+                      except Exception as e:
+                          logger.warning("Error al listar versiones en %s: %s", bucket_name, str(e))
+
+                      # Eliminar objetos sin versionado (fallback)
+                      try:
+                          list_response = s3.list_objects_v2(Bucket=bucket_name)
+                          while True:
+                              contents = list_response.get("Contents", [])
+                              if contents:
+                                  batch = [{"Key": obj["Key"]} for obj in contents]
+                                  try:
+                                      s3.delete_objects(Bucket=bucket_name, Delete={"Objects": batch, "Quiet": True})
+                                      total_deleted += len(batch)
+                                  except Exception as del_err:
+                                      logger.warning("Error al eliminar objetos en %s: %s", bucket_name, str(del_err))
+                              if not list_response.get("IsTruncated", False):
+                                  break
+                              list_response = s3.list_objects_v2(
+                                  Bucket=bucket_name,
+                                  ContinuationToken=list_response["NextContinuationToken"]
+                              )
+                      except Exception as e:
+                          logger.warning("Error al listar objetos en %s: %s", bucket_name, str(e))
+
+                      logger.info("Bucket %s vaciado.", bucket_name)
+
+                  return SUCCESS, f"{total_deleted} objetos eliminados de los buckets del participante"
+              except Exception as e:
+                  logger.error("Error al vaciar buckets: %s", str(e))
+                  return FAILED, f"Error al vaciar buckets: {str(e)}"
+
+
+          def handler(event, context):
+              logger.info("Evento recibido: %s", json.dumps(event))
+
+              request_type = event.get("RequestType", "")
+              properties = event.get("ResourceProperties", {})
+              resource_type = properties.get("ResourceType", "")
+
+              try:
+                  if resource_type == "S3DataCopier":
+                      if request_type == "Create":
+                          status, reason = handle_s3_data_copier(event)
+                      else:
+                          status, reason = SUCCESS, f"{request_type} no-op para S3DataCopier"
+                  elif resource_type == "S3BucketEmptier":
+                      if request_type == "Delete":
+                          status, reason = handle_s3_bucket_emptier(event)
+                      else:
+                          status, reason = SUCCESS, f"{request_type} no-op para S3BucketEmptier"
+                  else:
+                      status = FAILED
+                      reason = f"ResourceType no soportado: {resource_type}"
+
+                  cfn_send_response(event, context, status, reason)
+              except Exception as e:
+                  reason = f"Error inesperado: {str(e)}"
+                  logger.error(reason)
+                  cfn_send_response(event, context, FAILED, reason)
+      Tags:
+        - Key: Name
+          Value: !Sub 'custom-resource-${NombreParticipante}'
+
+  # ============================================================
+  # Custom Resources - Copiar datos y vaciar buckets
+  # ============================================================
+
+  S3DataCopierCR:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn:
+      - CustomResourceFunction
+      - BucketResoluciones
+      - BucketDocumentos
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      ResourceType: S3DataCopier
+      StagingBucketName: !Ref StagingBucketName
+      BucketResoluciones: !Ref BucketResoluciones
+      BucketDocumentos: !Ref BucketDocumentos
+
+  S3BucketEmptierCR:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn: CustomResourceFunction
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      ResourceType: S3BucketEmptier
+      BucketResoluciones: !Ref BucketResoluciones
+      BucketDocumentos: !Ref BucketDocumentos
+      BucketCloudTrail: !Ref BucketCloudTrail
+
+# ============================================================
+# Outputs
+# ============================================================
+
+Outputs:
+  ALBDNSName:
+    Description: URL del portal web del tribunal
+    Value: !GetAtt LoadBalancer.DNSName
+
+  BucketResolucionesName:
+    Description: Nombre del bucket S3 de resoluciones del tribunal
+    Value: !Ref BucketResoluciones
+
+  BucketDocumentosName:
+    Description: Nombre del bucket S3 de documentos y PII del tribunal
+    Value: !Ref BucketDocumentos
+
+  RDSInstanceId:
+    Description: Identificador de la instancia RDS MySQL del tribunal
+    Value: !Ref LabDatabase
+
+  LambdaFirmaArn:
+    Description: ARN de la funcion Lambda de firma digital
+    Value: !GetAtt LambdaFirmaDigital.Arn
+
+  KMSKeyArn:
+    Description: ARN de la clave KMS para cifrado y firma
+    Value: !GetAtt KMSKey.Arn
+
+  StackName:
+    Description: Nombre de la pila de CloudFormation del participante
+    Value: !Ref AWS::StackName

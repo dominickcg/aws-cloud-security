@@ -1,0 +1,9 @@
+id,nombre,dni,email,telefono,direccion,tipo_dato_sensible,detalle_sensible
+1,Juan Pérez García,12345678,juan.perez@example.com,+51-999-111-222,Av. Los Álamos 123 Lima,salud,Diagnóstico: hipertensión arterial crónica
+2,María López Torres,23456789,maria.lopez@example.com,+51-999-333-444,Jr. Las Palmeras 456 Arequipa,detención,Detenido: 2023-06-15 Comisaría Central por orden judicial
+3,Carlos Rodríguez Díaz,34567890,carlos.rodriguez@example.com,+51-999-555-666,Calle Los Cedros 789 Cusco,financiero,Deuda tributaria: S/. 50000 ante SUNAT
+4,Ana Martínez Flores,45678901,ana.martinez@example.com,+51-999-777-888,Av. El Sol 321 Trujillo,salud,Tratamiento oncológico en curso desde 2024-01
+5,Sebastián Pardo Vargas,56789012,sebastian.pardo@example.com,+51-999-999-000,Jr. Bolívar 654 Piura,detención,Arresto domiciliario desde 2024-03-01 por proceso penal
+6,Lucía Fernández Quispe,67890123,lucia.fernandez@example.com,+51-998-111-333,Calle Grau 987 Huancayo,financiero,Embargo preventivo cuenta bancaria BCP por S/. 120000
+7,Pedro Gutiérrez Ramos,78901234,pedro.gutierrez@example.com,+51-998-222-444,Av. Pardo 147 Chiclayo,salud,Discapacidad certificada: movilidad reducida permanente
+8,Carmen Huamán Ríos,89012345,carmen.huaman@example.com,+51-998-333-555,Jr. Amazonas 258 Iquitos,financiero,Quiebra personal declarada 2023-11 deuda total S/. 280000

@@ -1,0 +1,740 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Plantilla del Instructor - Lab 2: Gestion de Riesgos en la Nube con ISO 27005:2022.
+  Despliega la infraestructura de red compartida (VPC, subredes, gateways, tablas de rutas),
+  habilita servicios de seguridad singleton (AWS Config, Security Hub, GuardDuty, Macie)
+  y crea buckets S3 de soporte. Esta plantilla se despliega una sola vez antes del laboratorio.
+
+Resources:
+  # ============================================================
+  # Infraestructura de Red - VPC
+  # ============================================================
+
+  LabVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: vpc-lab-riesgos
+
+  # ============================================================
+  # Subredes Publicas (2 AZs distintas)
+  # ============================================================
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: subnet-publica-1
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: subnet-publica-2
+
+  # ============================================================
+  # Subredes Privadas para EC2 (2 AZs distintas, mismas que publicas)
+  # ============================================================
+
+  PrivateSubnetEC2A:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: subnet-privada-ec2-a
+
+  PrivateSubnetEC2B:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.4.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: subnet-privada-ec2-b
+
+  # ============================================================
+  # Subred Privada para RDS
+  # ============================================================
+
+  PrivateSubnetRDS:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.0.5.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: subnet-privada-rds
+
+  # ============================================================
+  # Internet Gateway
+  # ============================================================
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: igw-lab-riesgos
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref LabVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ============================================================
+  # NAT Gateway con EIP (en subred publica)
+  # ============================================================
+
+  NatGatewayEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: eip-nat-lab-riesgos
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: nat-lab-riesgos
+
+  # ============================================================
+  # Tabla de Rutas Publica (IGW)
+  # ============================================================
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref LabVPC
+      Tags:
+        - Key: Name
+          Value: rt-publica-lab-riesgos
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # ============================================================
+  # Tabla de Rutas Privada (NAT Gateway)
+  # ============================================================
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref LabVPC
+      Tags:
+        - Key: Name
+          Value: rt-privada-lab-riesgos
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetEC2ARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetEC2A
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetEC2BRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetEC2B
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetRDSRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetRDS
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ============================================================
+  # AWS Config - Bucket S3 para logs
+  # ============================================================
+
+  ConfigLogsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'config-logs-lab-riesgos-${AWS::AccountId}'
+      Tags:
+        - Key: Name
+          Value: config-logs-lab-riesgos
+
+  ConfigLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ConfigLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSConfigBucketPermissionsCheck
+            Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt ConfigLogsBucket.Arn
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+          - Sid: AWSConfigBucketDelivery
+            Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${ConfigLogsBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+  # ============================================================
+  # AWS Config - Recorder, Delivery Channel y Reglas
+  # ============================================================
+
+  ConfigRecorderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: config-recorder-role-lab-riesgos
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWS_ConfigRole
+      Tags:
+        - Key: Name
+          Value: config-recorder-role-lab-riesgos
+
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Properties:
+      Name: config-recorder-lab-riesgos
+      RoleARN: !GetAtt ConfigRecorderRole.Arn
+      RecordingGroup:
+        AllSupported: true
+
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    DependsOn: ConfigLogsBucketPolicy
+    Properties:
+      Name: config-delivery-lab-riesgos
+      S3BucketName: !Ref ConfigLogsBucket
+
+  ConfigRuleRdsStorageEncrypted:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: rds-storage-encrypted
+      Source:
+        Owner: AWS
+        SourceIdentifier: RDS_STORAGE_ENCRYPTED
+
+  ConfigRuleRdsMultiAzSupport:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: rds-multi-az-support
+      Source:
+        Owner: AWS
+        SourceIdentifier: RDS_MULTI_AZ_SUPPORT
+
+  ConfigRuleS3BucketPublicReadProhibited:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: s3-bucket-public-read-prohibited
+      Source:
+        Owner: AWS
+        SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED
+
+  ConfigRuleRestrictedCommonPorts:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: restricted-common-ports
+      InputParameters:
+        blockedPort1: '20'
+        blockedPort2: '21'
+        blockedPort3: '22'
+        blockedPort4: '3389'
+        blockedPort5: '3306'
+      Source:
+        Owner: AWS
+        SourceIdentifier: RESTRICTED_INCOMING_TRAFFIC
+
+  # ============================================================
+  # AWS Security Hub (con estandar FSBP)
+  # ============================================================
+
+  SecurityHub:
+    Type: AWS::SecurityHub::Hub
+    Properties:
+      EnableDefaultStandards: false
+      Tags:
+        Name: securityhub-lab-riesgos
+
+  SecurityHubFBSPStandard:
+    Type: AWS::SecurityHub::Standard
+    DependsOn: SecurityHub
+    Properties:
+      StandardsArn: !Sub 'arn:aws:securityhub:${AWS::Region}::standards/aws-foundational-security-best-practices/v/1.0.0'
+
+  # ============================================================
+  # Amazon GuardDuty
+  # ============================================================
+
+  GuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Properties:
+      Enable: true
+      Tags:
+        - Key: Name
+          Value: guardduty-lab-riesgos
+
+  # ============================================================
+  # Amazon Macie
+  # ============================================================
+
+  MacieSession:
+    Type: AWS::Macie::Session
+    Properties:
+      Status: ENABLED
+
+  # ============================================================
+  # S3 Bucket de Staging (datos de ejemplo)
+  # ============================================================
+
+  StagingBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'staging-datos-lab-riesgos-${AWS::AccountId}'
+      Tags:
+        - Key: Name
+          Value: staging-datos-lab-riesgos
+
+  # ============================================================
+  # Custom Resources - Rol IAM para Lambda
+  # ============================================================
+
+  CustomResourceLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: custom-resource-lambda-role-lab-riesgos
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CustomResourceLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InspectorPermissions
+                Effect: Allow
+                Action:
+                  - inspector2:Enable
+                  - inspector2:BatchGetAccountStatus
+                Resource: '*'
+              - Sid: ServiceLinkedRolePermissions
+                Effect: Allow
+                Action:
+                  - iam:CreateServiceLinkedRole
+                Resource: '*'
+              - Sid: MaciePermissions
+                Effect: Allow
+                Action:
+                  - macie2:UpdateAutomatedDiscoveryConfiguration
+                  - macie2:GetAutomatedDiscoveryConfiguration
+                Resource: '*'
+              - Sid: GuardDutyPermissions
+                Effect: Allow
+                Action:
+                  - guardduty:ListDetectors
+                  - guardduty:CreateSampleFindings
+                Resource: '*'
+              - Sid: S3Permissions
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                  - s3:HeadObject
+                  - s3:CopyObject
+                Resource:
+                  - !GetAtt StagingBucket.Arn
+                  - !Sub '${StagingBucket.Arn}/*'
+              - Sid: CloudWatchLogsPermissions
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Sid: STSPermissions
+                Effect: Allow
+                Action:
+                  - sts:GetCallerIdentity
+                Resource: '*'
+      Tags:
+        - Key: Name
+          Value: custom-resource-lambda-role-lab-riesgos
+
+  # ============================================================
+  # Custom Resources - Funcion Lambda
+  # ============================================================
+
+  CustomResourceFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: custom-resource-lab-riesgos
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt CustomResourceLambdaRole.Arn
+      Code:
+        ZipFile: |
+          """
+          Lambda de Custom Resources para la plantilla del instructor.
+
+          Soporta las siguientes operaciones (determinadas por ResourceProperties.ResourceType):
+          - InspectorEnabler: Habilita Amazon Inspector para EC2 y Lambda.
+          - MacieAutomatedDiscovery: Habilita el descubrimiento automatico de datos sensibles en Macie.
+          - GuardDutySampleFindings: Genera sample findings en GuardDuty.
+          - S3DataUploader: Copia objetos de un prefijo fuente a un bucket de staging.
+
+          Todas las operaciones son idempotentes y envian respuesta SUCCESS/FAILED a CloudFormation.
+          Las operaciones Delete son no-op (envian SUCCESS inmediatamente).
+          """
+
+          import json
+          import logging
+          import urllib.request
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          SUCCESS = "SUCCESS"
+          FAILED = "FAILED"
+
+
+          def cfn_send_response(event, context, status, reason="", data=None, physical_resource_id=None):
+              """Envia la respuesta a la URL pre-firmada de CloudFormation."""
+              response_body = {
+                  "Status": status,
+                  "Reason": reason or f"Ver logs en CloudWatch: {context.log_group_name}/{context.log_stream_name}",
+                  "PhysicalResourceId": physical_resource_id or context.log_stream_name,
+                  "StackId": event.get("StackId", ""),
+                  "RequestId": event.get("RequestId", ""),
+                  "LogicalResourceId": event.get("LogicalResourceId", ""),
+                  "NoEcho": False,
+                  "Data": data or {},
+              }
+
+              json_body = json.dumps(response_body).encode("utf-8")
+              response_url = event.get("ResponseURL", "")
+
+              if not response_url:
+                  logger.warning("No se encontro ResponseURL en el evento. Omitiendo envio de respuesta.")
+                  return
+
+              try:
+                  req = urllib.request.Request(
+                      response_url,
+                      data=json_body,
+                      headers={"Content-Type": ""},
+                      method="PUT",
+                  )
+                  with urllib.request.urlopen(req) as resp:
+                      logger.info("Respuesta enviada a CloudFormation: %s %s", resp.status, resp.reason)
+              except Exception as e:
+                  logger.error("Error al enviar respuesta a CloudFormation: %s", str(e))
+
+
+
+          def handle_inspector_enabler(event):
+              """Habilita Amazon Inspector para EC2 y Lambda. Idempotente."""
+              account_id = boto3.client("sts").get_caller_identity()["Account"]
+              client = boto3.client("inspector2")
+
+              try:
+                  client.enable(
+                      accountIds=[account_id],
+                      resourceTypes=["EC2", "LAMBDA"],
+                  )
+                  logger.info("Inspector habilitado para EC2 y Lambda en la cuenta %s", account_id)
+                  return SUCCESS, "Inspector habilitado exitosamente"
+              except client.exceptions.ConflictException:
+                  logger.info("Inspector ya estaba habilitado. Operacion idempotente exitosa.")
+                  return SUCCESS, "Inspector ya estaba habilitado"
+              except Exception as e:
+                  error_msg = str(e)
+                  if "already enabled" in error_msg.lower():
+                      logger.info("Inspector ya estaba habilitado. Operacion idempotente exitosa.")
+                      return SUCCESS, "Inspector ya estaba habilitado"
+                  logger.error("Error al habilitar Inspector: %s", error_msg)
+                  return FAILED, f"Error al habilitar Inspector: {error_msg}"
+
+
+          def handle_macie_automated_discovery(event):
+              """Habilita el descubrimiento automatico de datos sensibles en Macie. Idempotente."""
+              client = boto3.client("macie2")
+
+              try:
+                  client.update_automated_discovery_configuration(
+                      status="ENABLED",
+                      autoEnableOrganizationMembers="NONE",
+                  )
+                  logger.info("Macie automated discovery habilitado exitosamente.")
+                  return SUCCESS, "Macie automated discovery habilitado"
+              except client.exceptions.ConflictException:
+                  logger.info("Macie automated discovery ya estaba habilitado. Operacion idempotente exitosa.")
+                  return SUCCESS, "Macie automated discovery ya estaba habilitado"
+              except Exception as e:
+                  error_msg = str(e)
+                  if "already enabled" in error_msg.lower() or "already configured" in error_msg.lower():
+                      logger.info("Macie automated discovery ya estaba habilitado. Operacion idempotente exitosa.")
+                      return SUCCESS, "Macie automated discovery ya estaba habilitado"
+                  logger.error("Error al habilitar Macie automated discovery: %s", error_msg)
+                  return FAILED, f"Error al habilitar Macie automated discovery: {error_msg}"
+
+
+          def handle_guardduty_sample_findings(event):
+              """Genera sample findings en GuardDuty. Idempotente por naturaleza."""
+              client = boto3.client("guardduty")
+
+              try:
+                  detectors = client.list_detectors()
+                  detector_ids = detectors.get("DetectorIds", [])
+
+                  if not detector_ids:
+                      return FAILED, "No se encontro ningun detector de GuardDuty activo"
+
+                  detector_id = detector_ids[0]
+                  logger.info("Detector de GuardDuty encontrado: %s", detector_id)
+
+                  client.create_sample_findings(
+                      DetectorId=detector_id,
+                      FindingTypes=[
+                          "Recon:EC2/PortProbeUnprotectedPort",
+                          "UnauthorizedAccess:EC2/SSHBruteForce",
+                          "Trojan:EC2/DNSDataExfiltration",
+                      ],
+                  )
+                  logger.info("Sample findings generados exitosamente en GuardDuty.")
+                  return SUCCESS, "Sample findings generados en GuardDuty"
+              except Exception as e:
+                  logger.error("Error al generar sample findings en GuardDuty: %s", str(e))
+                  return FAILED, f"Error al generar sample findings: {str(e)}"
+
+
+          def handle_s3_data_uploader(event):
+              """Copia objetos de un prefijo fuente a un bucket de staging. Idempotente."""
+              properties = event.get("ResourceProperties", {})
+              staging_bucket = properties.get("StagingBucketName", "")
+              source_prefix = properties.get("SourcePrefix", "")
+
+              if not staging_bucket:
+                  return FAILED, "StagingBucketName no proporcionado en las propiedades"
+
+              s3 = boto3.client("s3")
+
+              try:
+                  # Listar objetos en el prefijo fuente del mismo bucket
+                  response = s3.list_objects_v2(Bucket=staging_bucket, Prefix=source_prefix)
+                  objects = response.get("Contents", [])
+
+                  if not objects:
+                      logger.info("No se encontraron objetos en %s/%s. Nada que copiar.", staging_bucket, source_prefix)
+                      return SUCCESS, "No se encontraron objetos para copiar"
+
+                  copied = 0
+                  for obj in objects:
+                      key = obj["Key"]
+                      # Verificar si el objeto ya existe antes de copiar
+                      try:
+                          s3.head_object(Bucket=staging_bucket, Key=key)
+                          logger.info("Objeto %s ya existe. Omitiendo.", key)
+                          copied += 1
+                      except s3.exceptions.ClientError:
+                          # El objeto no existe, copiar
+                          copy_source = {"Bucket": staging_bucket, "Key": key}
+                          s3.copy_object(
+                              Bucket=staging_bucket,
+                              CopySource=copy_source,
+                              Key=key,
+                          )
+                          copied += 1
+                          logger.info("Objeto copiado: %s", key)
+
+                  logger.info("Operacion completada: %d objetos procesados.", copied)
+                  return SUCCESS, f"{copied} objetos procesados exitosamente"
+              except Exception as e:
+                  logger.error("Error al copiar datos a S3: %s", str(e))
+                  return FAILED, f"Error al copiar datos a S3: {str(e)}"
+
+
+          # Mapa de operaciones soportadas
+          OPERATIONS = {
+              "InspectorEnabler": handle_inspector_enabler,
+              "MacieAutomatedDiscovery": handle_macie_automated_discovery,
+              "GuardDutySampleFindings": handle_guardduty_sample_findings,
+              "S3DataUploader": handle_s3_data_uploader,
+          }
+
+
+          def handler(event, context):
+              """Handler principal de la Lambda de Custom Resources."""
+              logger.info("Evento recibido: %s", json.dumps(event))
+
+              request_type = event.get("RequestType", "")
+              properties = event.get("ResourceProperties", {})
+              resource_type = properties.get("ResourceType", "")
+
+              # Las operaciones Delete son no-op: enviar SUCCESS inmediatamente
+              if request_type == "Delete":
+                  logger.info("Operacion Delete para %s. Enviando SUCCESS (no-op).", resource_type)
+                  cfn_send_response(event, context, SUCCESS, f"Delete no-op para {resource_type}")
+                  return
+
+              # Validar que el ResourceType es soportado
+              if resource_type not in OPERATIONS:
+                  reason = f"ResourceType no soportado: {resource_type}. Tipos validos: {list(OPERATIONS.keys())}"
+                  logger.error(reason)
+                  cfn_send_response(event, context, FAILED, reason)
+                  return
+
+              # Ejecutar la operacion correspondiente
+              try:
+                  operation = OPERATIONS[resource_type]
+                  status, reason = operation(event)
+                  cfn_send_response(event, context, status, reason)
+              except Exception as e:
+                  reason = f"Error inesperado en {resource_type}: {str(e)}"
+                  logger.error(reason)
+                  cfn_send_response(event, context, FAILED, reason)
+      Tags:
+        - Key: Name
+          Value: custom-resource-lab-riesgos
+
+  # ============================================================
+  # Custom Resources - Habilitacion de servicios
+  # ============================================================
+
+  InspectorEnablerCR:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn: CustomResourceFunction
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      ResourceType: InspectorEnabler
+
+  MacieAutomatedDiscoveryCR:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn:
+      - CustomResourceFunction
+      - MacieSession
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      ResourceType: MacieAutomatedDiscovery
+
+  GuardDutySampleFindingsCR:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn:
+      - CustomResourceFunction
+      - GuardDutyDetector
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      ResourceType: GuardDutySampleFindings
+
+  S3DataUploaderCR:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn:
+      - CustomResourceFunction
+      - StagingBucket
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      ResourceType: S3DataUploader
+      StagingBucketName: !Ref StagingBucket
+
+# ============================================================
+# Outputs
+# ============================================================
+
+Outputs:
+  VpcId:
+    Description: ID de la VPC compartida del laboratorio
+    Value: !Ref LabVPC
+
+  PublicSubnet1Id:
+    Description: ID de la subred publica 1
+    Value: !Ref PublicSubnet1
+
+  PublicSubnet2Id:
+    Description: ID de la subred publica 2
+    Value: !Ref PublicSubnet2
+
+  PrivateSubnetEC2AId:
+    Description: ID de la subred privada para EC2 en AZ-a
+    Value: !Ref PrivateSubnetEC2A
+
+  PrivateSubnetEC2BId:
+    Description: ID de la subred privada para EC2 en AZ-b
+    Value: !Ref PrivateSubnetEC2B
+
+  PrivateSubnetRDSId:
+    Description: ID de la subred privada para RDS
+    Value: !Ref PrivateSubnetRDS
+
+  StagingBucketName:
+    Description: Nombre del bucket S3 de staging con datos de ejemplo
+    Value: !Ref StagingBucket
