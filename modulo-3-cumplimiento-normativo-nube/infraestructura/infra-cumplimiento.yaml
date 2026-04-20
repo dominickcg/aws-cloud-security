@@ -1,0 +1,183 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Plantilla del Participante - Módulo 3: Auditoría de Cumplimiento Normativo en AWS.
+  Despliega recursos intencionalmente no conformes para ejercicios de auditoría
+  de cumplimiento normativo según la Ley 29733 y los Lineamientos SeGDi.
+
+# ============================================================
+# Parámetros
+# ============================================================
+
+Parameters:
+  NombreParticipante:
+    Type: String
+    Description: >-
+      Identificador único del participante. Se utiliza como sufijo en todos los
+      nombres de recursos desplegados. Solo letras minúsculas, números y guiones.
+    AllowedPattern: '^[a-z0-9-]+$'
+    ConstraintDescription: >-
+      El nombre del participante solo puede contener letras minúsculas, números y guiones.
+
+# ============================================================
+# Recursos
+# ============================================================
+
+Resources:
+
+  # ============================================================
+  # RECURSOS NO CONFORMES (para ejercicios de auditoría)
+  # Estos recursos tienen configuraciones que violan controles
+  # normativos específicos de la Ley 29733 y los Lineamientos SeGDi.
+  # Los participantes deben detectar y remediar estas no conformidades.
+  # ============================================================
+
+  # --- BucketDatosPersonales ---
+  # NO CONFORME: Sin cifrado KMS (viola Lineamientos SeGDi: cifrado con claves gestionadas por la organización)
+  # NO CONFORME: Sin Block Public Access (viola Art. 5.5 Ley 29733: protección contra acceso no autorizado)
+  # NOTA: Desde 2023, AWS aplica cifrado SSE-S3 y Block Public Access por defecto en buckets nuevos.
+  # Para que las reglas de Config detecten no conformidades, se deshabilitan explícitamente estos defaults.
+  BucketDatosPersonales:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'datos-personales-${NombreParticipante}-${AWS::AccountId}'
+      # Deshabilitar Block Public Access explícitamente para que Config detecte no conformidad
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      Tags:
+        - Key: Name
+          Value: !Sub 'datos-personales-${NombreParticipante}'
+
+  # --- BucketDocumentos ---
+  # PARCIALMENTE CONFORME: Tiene cifrado AES256 pero NO tiene Block Public Access
+  # NO CONFORME: Sin Block Public Access (viola Art. 5.5 Ley 29733: protección contra acceso no autorizado)
+  # NOTA: Desde 2023, AWS aplica Block Public Access por defecto. Se deshabilita explícitamente.
+  BucketDocumentos:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'documentos-entidad-${NombreParticipante}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Deshabilitar Block Public Access explícitamente para que Config detecte no conformidad
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      Tags:
+        - Key: Name
+          Value: !Sub 'documentos-entidad-${NombreParticipante}'
+
+  # --- UsuarioAuditoria ---
+  # NO CONFORME: Sin MFA configurado (viola Lineamientos SeGDi: gestión de identidad y control de acceso)
+  # Tiene credenciales de consola pero sin segundo factor de autenticación
+  UsuarioAuditoria:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub 'auditor-${NombreParticipante}'
+      LoginProfile:
+        Password: !Sub 'TempPass123!${NombreParticipante}'
+        PasswordResetRequired: true
+      # Intencionalmente SIN MFA — para detección por regla iam-user-mfa-enabled
+      Tags:
+        - Key: Name
+          Value: !Sub 'auditor-${NombreParticipante}'
+
+  # ============================================================
+  # RECURSOS CONFORMES (soporte para el laboratorio)
+  # Estos recursos están correctamente configurados y sirven como
+  # infraestructura de soporte para los ejercicios de trazabilidad.
+  # ============================================================
+
+  # --- BucketCloudTrail ---
+  # CONFORME: Cifrado habilitado y Block Public Access configurado
+  # Almacena los logs de CloudTrail para ejercicios de trazabilidad
+  BucketCloudTrail:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'trail-cumplimiento-${NombreParticipante}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: !Sub 'trail-cumplimiento-${NombreParticipante}'
+
+  # --- BucketCloudTrailPolicy ---
+  # Política que permite a CloudTrail escribir logs en el bucket
+  BucketCloudTrailPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketCloudTrail
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !Sub 'arn:aws:s3:::${BucketCloudTrail}'
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub 'arn:aws:s3:::${BucketCloudTrail}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+                s3:x-amz-acl: bucket-owner-full-control
+
+  # --- TrailAuditoria ---
+  # CONFORME: Trail activo para registrar acciones de remediación
+  # Permite ejercicios de trazabilidad en la Parte 4 del laboratorio
+  TrailAuditoria:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: BucketCloudTrailPolicy
+    Properties:
+      TrailName: !Sub 'trail-cumplimiento-${NombreParticipante}'
+      S3BucketName: !Ref BucketCloudTrail
+      IsLogging: true
+      IsMultiRegionTrail: false
+      Tags:
+        - Key: Name
+          Value: !Sub 'trail-cumplimiento-${NombreParticipante}'
+
+# ============================================================
+# Outputs
+# ============================================================
+
+Outputs:
+  BucketDatosPersonalesName:
+    Description: Nombre del bucket S3 de datos personales (no conforme - sin cifrado KMS, sin Block Public Access)
+    Value: !Ref BucketDatosPersonales
+
+  BucketDocumentosName:
+    Description: Nombre del bucket S3 de documentos (no conforme - sin Block Public Access)
+    Value: !Ref BucketDocumentos
+
+  UsuarioAuditoriaName:
+    Description: Nombre del usuario IAM de auditoría (no conforme - sin MFA)
+    Value: !Ref UsuarioAuditoria
+
+  TrailAuditoriaName:
+    Description: Nombre del trail de CloudTrail (conforme)
+    Value: !Ref TrailAuditoria
+
+  BucketCloudTrailName:
+    Description: Nombre del bucket S3 para logs de CloudTrail (conforme)
+    Value: !Ref BucketCloudTrail
